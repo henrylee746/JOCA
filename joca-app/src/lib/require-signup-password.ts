@@ -31,7 +31,16 @@ export async function requireSignupPassword(
       password: decodeURIComponent(sent),
     }));
 
-  if (!matches) {
+  // Mark this exact row now. Better Auth's own update goes by email, so a sign-up
+  // landing in between would get its new row verified. A verified row is never replaced.
+  const marked =
+    matches &&
+    (await prisma.user.updateMany({
+      where: { id: userId },
+      data: { emailVerified: true },
+    }));
+
+  if (!marked || marked.count === 0) {
     throw new APIError("UNAUTHORIZED", {
       code: "INVALID_PASSWORD",
       message: "That password doesn't match this sign-up.",
