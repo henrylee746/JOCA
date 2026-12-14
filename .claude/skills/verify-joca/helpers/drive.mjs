@@ -134,16 +134,21 @@ const waiting = async (t) =>
      where u."emailVerified" and (u."membershipStatus"='pending_approval'
        or (u."membershipStatus"='approved' and s.status is distinct from 'active'))`))[0].n;
 
+/** The link the verification email carries, signed with this run's secret. */
+function verificationLink(email) {
+  const b64 = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const now = Math.floor(Date.now() / 1000);
+  const body = `${b64({ alg: "HS256" })}.${b64({ email, iat: now, exp: now + 600 })}`;
+  const signature = createHmac("sha256", state.authSecret).update(body).digest("base64url");
+  return `${BASE}/api/auth/verify-email?token=${body}.${signature}&callbackURL=/pending`;
+}
+
 /** Signs up in a separate browser session, then opens the link the verification email would carry. */
 async function verifiedApplicant(t, email = `verify-${Date.now()}@example.com`) {
   const context = await browser.newContext();
   const page = await context.newPage();
   await signUp({ page, step: (_, action) => action() }, email, PASSWORD);
-  const b64 = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
-  const now = Math.floor(Date.now() / 1000);
-  const body = `${b64({ alg: "HS256" })}.${b64({ email, iat: now, exp: now + 600 })}`;
-  const signature = createHmac("sha256", state.authSecret).update(body).digest("base64url");
-  await page.goto(`${BASE}/api/auth/verify-email?token=${body}.${signature}&callbackURL=/pending`);
+  await page.goto(verificationLink(email));
   await expect(page.getByText("Application pending review")).toBeVisible();
   await context.close();
   const [user] = await t.sql("applicant", `select "emailVerified" from "user" where email=$1`, [email]);
@@ -615,6 +620,62 @@ const journeys = {
     });
   },
 
+  // Someone else signing up with your address must not get an account you then verify for them.
+  async "signup-takeover"(t) {
+    const { page } = t;
+    const email = `verify-${Date.now()}@example.com`;
+    const [owner, stranger] = ["owner-password-123", "stranger-password-456"];
+    const signUpWith = async (password) => {
+      const context = await browser.newContext();
+      const other = await context.newPage();
+      await signUp({ page: other, step: (_, action) => action() }, email, password);
+      await context.close();
+    };
+    const signInStatus = async (password) => {
+      await signInTurn();
+      const response = await fetch(`${BASE}/api/auth/sign-in/email`, {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: BASE },
+        body: JSON.stringify({ email, password }),
+      });
+      return response.status;
+    };
+    const verified = async () =>
+      (await t.sql("account", `select "emailVerified" from "user" where email=$1`, [email]))[0].emailVerified;
+
+    await signUpWith(owner);
+    await signUpWith(stranger);
+    // The link in the owner's inbox names only the address, whichever sign-up sent it.
+    await t.step("the owner opens the verification link", () => page.goto(verificationLink(email)));
+    const password = page.getByLabel("Password", { exact: true });
+    if (await password.isVisible()) {
+      await t.step("the owner enters their own password", async () => {
+        await password.fill(owner);
+        await page.getByRole("button", { name: "Verify email" }).click();
+        await expect(page.getByRole("alert").filter({ hasText: "password" })).toBeVisible();
+      });
+    }
+    await t.soft("the stranger cannot sign in", async () => {
+      const status = await signInStatus(stranger);
+      t.note(`- stranger sign-in: HTTP ${status}`);
+      expect(status).not.toBe(200);
+      expect(await verified()).toBe(false);
+    });
+
+    await t.soft("the owner can take the address back", async () => {
+      await signUpWith(owner);
+      await t.step("open the new link and enter the password", async () => {
+        await page.context().clearCookies();
+        await page.goto(verificationLink(email));
+        await page.getByLabel("Password", { exact: true }).fill(owner);
+        await page.getByRole("button", { name: "Verify email" }).click();
+        await expect(page.getByText("Application pending review")).toBeVisible();
+      });
+      expect(await verified()).toBe(true);
+      expect(await signInStatus(stranger)).toBe(401);
+    });
+  },
+
   async signup(t) {
     const { page } = t;
     const email = `verify-${Date.now()}@example.com`;
@@ -817,6 +878,7 @@ const MODES = {
   elections: ["demo"],
   events: ["demo", "site"],
   signup: ["site"],
+  "signup-takeover": ["site"],
   "payment-pending": ["site"], "signup-again": ["site"],
   "login-redirect": ["site"],
   "staff-admin": ["site"],
