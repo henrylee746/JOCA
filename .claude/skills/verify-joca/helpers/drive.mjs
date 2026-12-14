@@ -143,12 +143,19 @@ function verificationLink(email) {
   return `${BASE}/api/auth/verify-email?token=${body}.${signature}&callbackURL=/pending`;
 }
 
+/** The page a verification link opens asks for the account's password. */
+async function confirmPassword(page, password) {
+  await page.getByLabel("Password", { exact: true }).fill(password);
+  await page.getByRole("button", { name: "Verify email" }).click();
+}
+
 /** Signs up in a separate browser session, then opens the link the verification email would carry. */
-async function verifiedApplicant(t, email = `verify-${Date.now()}@example.com`) {
+async function verifiedApplicant(t, email = `verify-${Date.now()}@example.com`, linkFor = verificationLink) {
   const context = await browser.newContext();
   const page = await context.newPage();
   await signUp({ page, step: (_, action) => action() }, email, PASSWORD);
-  await page.goto(verificationLink(email));
+  await page.goto(await linkFor(email));
+  await confirmPassword(page, PASSWORD);
   await expect(page.getByText("Application pending review")).toBeVisible();
   await context.close();
   const [user] = await t.sql("applicant", `select "emailVerified" from "user" where email=$1`, [email]);
@@ -647,14 +654,10 @@ const journeys = {
     await signUpWith(stranger);
     // The link in the owner's inbox names only the address, whichever sign-up sent it.
     await t.step("the owner opens the verification link", () => page.goto(verificationLink(email)));
-    const password = page.getByLabel("Password", { exact: true });
-    if (await password.isVisible()) {
-      await t.step("the owner enters their own password", async () => {
-        await password.fill(owner);
-        await page.getByRole("button", { name: "Verify email" }).click();
-        await expect(page.getByRole("alert").filter({ hasText: "password" })).toBeVisible();
-      });
-    }
+    await t.soft("the owner's password does not confirm the stranger's sign-up", async () => {
+      await confirmPassword(page, owner);
+      await expect(page.getByRole("alert").filter({ hasText: "doesn't match" })).toBeVisible();
+    });
     await t.soft("the stranger cannot sign in", async () => {
       const status = await signInStatus(stranger);
       t.note(`- stranger sign-in: HTTP ${status}`);
@@ -667,8 +670,7 @@ const journeys = {
       await t.step("open the new link and enter the password", async () => {
         await page.context().clearCookies();
         await page.goto(verificationLink(email));
-        await page.getByLabel("Password", { exact: true }).fill(owner);
-        await page.getByRole("button", { name: "Verify email" }).click();
+        await confirmPassword(page, owner);
         await expect(page.getByText("Application pending review")).toBeVisible();
       });
       expect(await verified()).toBe(true);
@@ -752,7 +754,18 @@ journeys.membership = async (t) => {
   const stripe = new (require("stripe"))(local.STRIPE_SECRET_KEY);
   const resend = new (require("resend").Resend)(local.RESEND_API_KEY);
 
-  const email = await verifiedApplicant(t, `delivered+member-${Date.now()}@resend.dev`);
+  // The link from the email Resend accepted, not one signed here.
+  const emailedLink = async (to) => {
+    let sent;
+    await expect.poll(async () => {
+      const list = await resend.emails.list({ limit: 20 });
+      sent = list.data?.data?.find((m) => m.to.includes(to) && /verify/i.test(m.subject));
+      return Boolean(sent);
+    }, { timeout: 30_000, intervals: [2_000] }).toBe(true);
+    const { data } = await resend.emails.get(sent.id);
+    return data.html.match(/href="([^"]*\/api\/auth\/verify-email[^"]*)"/)[1].replaceAll("&amp;", "&");
+  };
+  const email = await verifiedApplicant(t, `delivered+member-${Date.now()}@resend.dev`, emailedLink);
   const stored = async () => (await t.sql("member",
     `select u.id, u."membershipStatus", u."stripeCustomerId", s.status from "user" u
      left join subscription s on s."referenceId"=u.id where u.email=$1`, [email]))[0];

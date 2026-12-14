@@ -1,0 +1,40 @@
+import { APIError } from "better-auth/api";
+import { verifyPassword } from "better-auth/crypto";
+import prisma from "@/lib/prisma";
+import { VERIFICATION_PASSWORD_HEADER } from "@/lib/auth-constants";
+
+/**
+ * A verification link names only an email address, and someone else may have
+ * signed up with it. So the person opening the link also has to know the
+ * account's password. A link opened without one goes to the page that asks.
+ */
+export async function requireSignupPassword(
+  userId: string,
+  request: Request | undefined,
+) {
+  const sent = request?.headers.get(VERIFICATION_PASSWORD_HEADER);
+  if (request && !sent) {
+    throw new APIError("FOUND", undefined, {
+      location: `/email-verification/confirm${new URL(request.url).search}`,
+    });
+  }
+
+  const account = await prisma.account.findFirst({
+    where: { userId, providerId: "credential" },
+    select: { password: true },
+  });
+  const matches =
+    sent &&
+    account?.password &&
+    (await verifyPassword({
+      hash: account.password,
+      password: decodeURIComponent(sent),
+    }));
+
+  if (!matches) {
+    throw new APIError("UNAUTHORIZED", {
+      code: "INVALID_PASSWORD",
+      message: "That password doesn't match this sign-up.",
+    });
+  }
+}
